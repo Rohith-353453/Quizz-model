@@ -10,6 +10,7 @@ from flask import Flask, render_template, request, redirect, url_for, flash
 from flask_login import LoginManager, UserMixin, login_user, login_required, logout_user, current_user
 from flask_socketio import SocketIO, emit, join_room, leave_room
 from pymongo import MongoClient
+from pymongo.errors import PyMongoError
 from bson import ObjectId
 from werkzeug.security import generate_password_hash, check_password_hash
 from dotenv import load_dotenv
@@ -731,43 +732,68 @@ def index():
 
 @app.route('/login', methods=['GET', 'POST'])
 def login():
-    users, _, _ = get_collections()
     if request.method == 'POST':
-        email = request.form['email'].strip()
-        password = request.form['password']
-        role = request.form['role']
-        user_data = users.find_one({'email': email, 'role': role})
-        if user_data and check_password_hash(user_data['password'], password):
-            user = User(str(user_data['_id']), user_data['username'], user_data['role'])
-            login_user(user)
-            return redirect(url_for('dashboard'))
+        email = request.form.get('email', '').strip().lower()
+        password = request.form.get('password', '')
+        role = request.form.get('role', '')
+
+        if not email or not password or role not in ('student', 'master'):
+            flash('Please enter an email, password, and valid role')
+            return render_template('login.html')
+
+        try:
+            users, _, _ = get_collections()
+            user_data = users.find_one({'email': email, 'role': role})
+            if (
+                user_data
+                and user_data.get('password')
+                and check_password_hash(user_data['password'], password)
+            ):
+                user = User(str(user_data['_id']), user_data['username'], user_data['role'])
+                login_user(user)
+                return redirect(url_for('dashboard'))
+        except (PyMongoError, ValueError, KeyError, TypeError):
+            app.logger.exception("Login database error")
+            flash('Login is temporarily unavailable. Please try again.')
+            return render_template('login.html')
+
         flash('Invalid credentials')
     return render_template('login.html')
 
 @app.route('/register', methods=['GET', 'POST'])
 def register():
-    users, _, _ = get_collections()
     if request.method == 'POST':
-        username = request.form['username'].strip()
-        email = request.form['email'].strip().lower()
-        password = generate_password_hash(request.form['password'])
+        username = request.form.get('username', '').strip()
+        email = request.form.get('email', '').strip().lower()
+        password = request.form.get('password', '')
         role = request.form.get('role', 'student')
         if role not in ['student', 'master']:
             role = 'student'
 
-        if users.find_one({'email': email}):
-            flash('Email already exists')
-            return render_template('register.html')
-        if users.find_one({'username': username}):
-            flash('Username already taken')
+        if not username or not email or len(password) < 6:
+            flash('Please enter a username, email, and password with at least 6 characters')
             return render_template('register.html')
 
-        user_id = users.insert_one({
-            'username': username,
-            'email': email,
-            'password': password,
-            'role': role
-        }).inserted_id
+        try:
+            users, _, _ = get_collections()
+            if users.find_one({'email': email}):
+                flash('Email already exists')
+                return render_template('register.html')
+            if users.find_one({'username': username}):
+                flash('Username already taken')
+                return render_template('register.html')
+
+            user_id = users.insert_one({
+                'username': username,
+                'email': email,
+                'password': generate_password_hash(password),
+                'role': role
+            }).inserted_id
+        except (PyMongoError, ValueError) as exc:
+            app.logger.exception("Registration database error")
+            flash('Registration is temporarily unavailable. Please try again.')
+            return render_template('register.html')
+
         user = User(str(user_id), username, role)
         login_user(user)
         flash('Registration successful!')
